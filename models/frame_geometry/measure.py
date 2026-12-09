@@ -175,6 +175,17 @@ def _drop_outliers(tr: dict) -> dict:
 def _local_poly(t: np.ndarray, p: np.ndarray, t0: float, half: float, min_pts: int, deg: int = 2):
     """Fit p(t) ~ poly(t - t0) on points within +-half of t0 (window grows until min_pts).
     Returns (value, first derivative, second derivative) as [D] arrays, or None."""
+    if not len(t) or t0 < t[0]-1e-9 or t0 > t[-1]+1e-9:
+        return None
+    from .calibration import gap_limit
+    # A fit may expand within an observed segment, but never bridge a large gap.
+    breaks = np.flatnonzero(np.diff(t)>gap_limit(t))+1
+    for segment in np.split(np.arange(len(t)),breaks):
+        if len(segment) and t[segment[0]]-1e-9 <= t0 <= t[segment[-1]]+1e-9:
+            t,p = t[segment],p[segment]
+            break
+    else:
+        return None
     if len(t) < max(min_pts, deg + 1):
         return None
     hw = half
@@ -217,8 +228,26 @@ def _window(t, t1, t2):
     return lo, hi
 
 
+def _supported_window(t,p,t1,t2):
+    from .calibration import gap_limit
+    lo,hi = _window(t,t1,t2)
+    if lo<t[0]-1e-9 or hi>t[-1]+1e-9 or hi<lo:
+        return None
+    keep = (t>=lo-1e-9)&(t<=hi+1e-9)
+    tt,pp = t[keep],p[keep]
+    if not len(tt) or np.any(np.diff(tt)>gap_limit(t)+1e-9):
+        return None
+    return tt,pp
+
+
 def average_speed(t, p, t1=None, t2=None):
     lo, hi = _window(t, t1, t2)
+    support = _supported_window(t,p,t1,t2)
+    if support is None:
+        return None
+    t,p = support
+    if len(t)<5:
+        return None
     grid = t[(t >= lo - 1e-9) & (t <= hi + 1e-9)]
     if len(grid) < 2:
         grid = np.linspace(max(lo, t[0]), min(hi, t[-1]), 5)
@@ -229,13 +258,15 @@ def average_speed(t, p, t1=None, t2=None):
 
 def window_accel(t, p, t1=None, t2=None):
     """|a| from one quadratic fit over [t1, t2] (whole track by default)."""
-    lo, hi = _window(t, t1, t2)
-    m = (t >= lo - 1e-9) & (t <= hi + 1e-9)
-    if m.sum() < 5:
+    support = _supported_window(t,p,t1,t2)
+    if support is None:
         return None
-    tt = t[m] - t[m].mean()
+    t,p = support
+    if len(t)<5:
+        return None
+    tt = t - t.mean()
     X = np.vander(tt, 3, increasing=True)
-    coef, *_ = np.linalg.lstsq(X, p[m], rcond=None)
+    coef, *_ = np.linalg.lstsq(X, p, rcond=None)
     return float(np.linalg.norm(2 * coef[2]))
 
 
@@ -255,6 +286,10 @@ def gravity_accel_px(t, p):
 
 
 def path_length(t, p, t1=None, t2=None):
+    support = _supported_window(t,p,t1,t2)
+    if support is None:
+        return None
+    t,p = support
     lo, hi = _window(t, t1, t2)
     grid = t[(t >= lo - 1e-9) & (t <= hi + 1e-9)]
     if len(grid) < 2:

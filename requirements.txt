@@ -1,4 +1,5 @@
-streamlit>=1.40
+streamlit>=1.49
+Pillow>=10.1
 av
 numpy
 PyYAML

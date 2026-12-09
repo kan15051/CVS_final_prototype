@@ -5,17 +5,13 @@ Decision order for the metric scale
 2D questions: scale s [m/px] = prior value (SI) / the same quantity measured in pixels
 on the prior object's track. Answer = target quantity in pixels * s.
 
-3D questions (depth_info present):
-  (a) prior object has depth -> calibrate the focal length f so that the prior quantity
-      measured on the 3D track equals the prior value (rejected if f implies a field of
-      view outside ~11-118 deg); targets with depth are then measured in 3D camera
-      coordinates (lateral motion from pixels, radial motion from depth; a single depth
-      anchor is extended over time with the apparent-size "looming" cue).
-  (b) target has depth but f could not be calibrated -> assumed focal length
-      (default_focal, ~64 deg horizontal FOV) with the target's own depth.
-  (c) target has no depth and the prior is a size -> the prior's 2D pixel scale s.
-  (d) target has no depth, kinematic prior -> f (calibrated or assumed) and the median
-      annotated depth of the scene.
+3D questions (depth_info present): each target needs its own unambiguous radial-depth
+binding. Eligible priors independently calibrate focal length; incompatible calibrations
+are rejected. If no prior has usable depth, an assumed focal length is labeled explicitly.
+Radial depth is converted to camera coordinates; projected sizes use axial Z/f.
+Timed depth interpolation stays within its support. Constant depth over an interval is
+an explicit assumption, with no apparent-size extrapolation or scene-depth borrowing.
+Dynamic calibration uses shared supported intervals and rejects unsafe observation gaps.
 Every question that cannot be answered this way gets a label-free fallback (see
 `fallback_value`) and a failure reason.
 """
@@ -29,6 +25,7 @@ import numpy as np
 from . import measure as M
 from .parse import KIND_DIM, si_to_unit, unit_to_si
 from .visibility import visible_motion_track
+from . import calibration as C
 
 PLAUSIBLE_RATIO = 1e3  # predictions >1000x away from the reference value are rejected
 FOCAL_RANGE = (0.3, 5.0)  # calibrated focal length must lie in [0.3, 5] x max(W, H) (FOV ~11-118 deg)
@@ -78,6 +75,17 @@ class VideoContext:
         self.t = dets["frame_idx"] / self.fps if dets is not None else None
         self._cache: dict = {}
 
+    def pair(self, obj):
+        from .tracking import paired_tracks
+        key = ('pair',obj['query'])
+        if key not in self._cache:
+            if self.dets is None or obj['query'] not in self.qindex:
+                self._cache[key] = ([None,None], {'reason':'not_detected','ambiguous':True})
+            else:
+                boxes, scores, _ = self._exclusive_scores(self.qindex[obj['query']])
+                self._cache[key] = paired_tracks(boxes,scores,self.t,self.w,self.h)
+        return self._cache[key]
+
     def track(self, obj: dict, instance: int = 0):
         key = (obj["query"], obj.get("spatial"), instance)
         if key in self._cache:
@@ -91,6 +99,9 @@ class VideoContext:
                 boxes, scores, self.t,
                 spatial=obj.get("spatial"), w=self.w, h=self.h, instance=instance,
             )
+            from .tracking import multiple_instances
+            res[1]['multiple_instances'] = multiple_instances(boxes,scores)
+            res[1]['instance_ambiguous'] = res[1]['multiple_instances'] and not obj.get('spatial')
             res[1]["n_boxes_suppressed_by_other_queries"] = n_sup
         self._cache[key] = res
         return res
@@ -153,7 +164,8 @@ def pixel_view(tr: dict) -> View:
 
 
 def metric3d_view(tr: dict, d: np.ndarray, f: float, w: int, h: int) -> View:
-    return View(tr, M.positions_3d(tr, d, f, w, h), d / f)
+    positions = M.positions_3d(tr,d,f,w,h)
+    return View(tr,positions,positions[:,2]/f)
 
 
 def _resolve_t(t, views: list[View]):
@@ -171,13 +183,25 @@ def quantity(spec: dict, views: list[View], flags: list[str]) -> float | None:
     t0 = times.get("t")
     t1, t2 = times.get("t1"), times.get("t2")
     for tt in [x for x in (t0, t1, t2) if isinstance(x, (int, float))]:
-        lo = min(w.t[0] for w in views)
-        hi = max(w.t[-1] for w in views)
-        if tt < lo - 0.25 or tt > hi + 0.25:
+        lo = max(w.t[0] for w in views)
+        hi = min(w.t[-1] for w in views)
+        if tt < lo - 1e-9 or tt > hi + 1e-9:
             flags.append("time_outside_track")
+            return None
     if kind == "size":
         s = M.size_px_series(v.box, spec.get("dim") or "length") * v.size_factor
-        return float(np.median(s))
+        if t0 is not None:
+            tq = _resolve_t(t0,views)
+            # Size interpolation is bounded by the same supported segments as positions.
+            if M.position_at(v.t,v.pos,tq) is None:
+                return None
+            return float(np.interp(tq,v.t,s))
+        keep = np.ones(len(v.t),dtype=bool)
+        if isinstance(t1,(int,float)):
+            keep &= v.t>=t1-1e-9
+        if isinstance(t2,(int,float)):
+            keep &= v.t<=t2+1e-9
+        return float(np.median(s[keep])) if keep.any() else None
     if kind == "speed":
         if isinstance(t0, (int, float)) and not spec.get("average"):
             vel = M.velocity_at(v.t, v.pos, t0)
@@ -258,13 +282,19 @@ def _prior_tracks(ctx: VideoContext, p: dict, gravity_candidates: list[dict]):
     if not p.get("objects"):
         return None, None, {"reason": "prior_object_unparsed"}
     obj = p["objects"][0]
-    tr, info = ctx.track(obj)
+    if p['kind'] == 'size':
+        from .tracking import reference_track
+        tr, info = reference_track(ctx,obj)
+    else:
+        tr, info = ctx.track(obj)
     return tr, obj, info
 
 
 def _prior_px(p: dict, tr: dict, info: dict, flags: list[str]) -> float | None:
     if p.get("gravity"):
-        return info.get("gravity_ay_px")
+        value = M.gravity_accel_px(tr['t'],M._centers(tr['box']))
+        info['gravity_ay_px'] = value
+        return value
     spec = {"kind": p["kind"], "dim": p.get("dim"), "times": p.get("times", {}), "average": p.get("average")}
     if p["kind"] in ("speed", "accel") and len(tr["t"]) < 5:
         return None
@@ -315,7 +345,21 @@ def _solve_focal(p: dict, tr: dict, d: np.ndarray, w: int, h: int, target_si: fl
 def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoContext,
           gravity_candidates: list[dict], ref: dict, *, filter_visibility: bool = False) -> dict:
     rec: dict = {"qid": int(row.qid), "category": row.category, "question_spec": qspec, "prior_specs": priors,
-                 "flags": [], "reason": None}
+                 "flags": [], "reason": None, "tracks": [], "depth_inputs": depth,
+                 "detector_size": [ctx.w, ctx.h], "fps": ctx.fps}
+    rec['assumptions'] = []
+
+    def record_track(track, obj, role, instance=0, **measurement):
+        if track is None:
+            return
+        rec["tracks"].append({
+            "role": role, "query": obj["query"], "instance": instance,
+            "observations": [
+                {"frame_index": int(round(float(t) * ctx.fps)), "time_s": float(t),
+                 "box": box.tolist(), "score": float(score), "used": True}
+                for t, box, score in zip(track["t"], track["box"], track["score"])
+            ], **measurement,
+        })
     flags = rec["flags"]
     target_unit = row.target_unit
     tdim = KIND_DIM.get(qspec.get("kind"), "L")
@@ -334,6 +378,7 @@ def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoCon
                 rec["rejected_si"] = value_si
                 value_si, reason = None, "implausible_value"
         used_fb = value_si is None
+        rec['calibration_status'] = 'unavailable' if used_fb else rec.get('calibration_status','supplied_depth')
         v = fb_si if used_fb else value_si
         rec.update({
             "method": "fallback" if used_fb else method,
@@ -350,12 +395,14 @@ def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoCon
         return finish(None, "prior_parse_failed", "")
     # camera distance straight from depth_info
     if qspec["kind"] == "camera_dist":
-        ents = M.object_depth(qspec["objects"][0]["query"], depth)
-        if not ents:
-            return finish(None, "depth_missing_for_target", "")
         t0 = qspec["times"].get("t")
         tq = np.array([t0 if isinstance(t0, (int, float)) else 0.0])
-        return finish(float(M.depth_series(ents, tq)[0]), None, "depth_info")
+        values, diagnostic = C.depth_values(qspec['objects'][0],depth,{'t':tq})
+        rec['depth_provenance'] = [diagnostic]
+        if values is None:
+            return finish(None,'depth_missing_for_target' if diagnostic['status']=='missing_depth' else diagnostic['status'],'')
+        rec['assumptions'].extend(diagnostic['assumptions'])
+        return finish(float(values[0]),None,'depth_info')
 
     if ctx.dets is None:
         return finish(None, "video_decode_failed", "")
@@ -364,31 +411,62 @@ def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoCon
     tracks, tinfo = [], []
     objs = qspec["objects"]
     if qspec["kind"] == "distance" and len(objs) == 1:
-        for inst in (0, 1):
-            tr, info = ctx.track(objs[0], instance=inst)
-            tracks.append(tr)
-            tinfo.append(info)
-        objs = [objs[0], objs[0]]
+        tracks, pair_info = ctx.pair(objs[0])
+        tinfo = [dict(pair_info,instance=i+1) for i in range(2)]
+        rec['pair_tracking'] = pair_info
+        if pair_info['ambiguous']:
+            flags.append('target_identity_ambiguous')
+        objs = [dict(objs[0],spatial='left'),dict(objs[0],spatial='right')]
     else:
         for o in objs[:2]:
             tr, info = ctx.track(o)
             tracks.append(tr)
             tinfo.append(info)
     rec["target_tracks"] = tinfo
+    if any(info.get('instance_ambiguous') for info in tinfo):
+        flags.append('target_instance_ambiguous')
+    for i, (tr, obj) in enumerate(zip(tracks, objs)):
+        record_track(tr, obj, "target", i + 1)
     if any(tr is None for tr in tracks):
         return finish(None, "target_not_detected", "")
     needs_motion = qspec["kind"] in ("speed", "accel", "displacement", "path", "orbit")
     if needs_motion and any(len(tr["t"]) < 5 for tr in tracks):
         return finish(None, "target_track_too_short", "")
+    is3d = row.category in ('3S','3D') and bool(depth)
+    if not is3d and filter_visibility and qspec['kind'] in ('speed','accel'):
+        target_track, diagnostic = visible_motion_track(tracks[0],qspec['times'],ctx.w,ctx.h)
+        tracks = [target_track]
+        rec['visibility_filter'] = diagnostic
 
     # ---- prior -> 2D scale ----
     s2d, pinfo_all = [], []
-    prior_used = None
+    prior_records = []
+    candidates = []
     for p in priors:
         ptr, pobj, pinfo = _prior_tracks(ctx, p, gravity_candidates)
         pinfo_all.append(pinfo)
-        if ptr is None:
+        if ptr is not None:
+            candidates.append([p,ptr,pobj,pinfo])
+    rec['prior_tracks'] = pinfo_all
+    # Align all references before measuring any scale, so prior ordering cannot
+    # make an earlier reference use a wider interval than a later one.
+    for i,(p,ptr,_,_) in enumerate(candidates):
+        if p['kind'] not in ('speed','accel') and not p.get('gravity'):
             continue
+        others = [j for j in range(len(candidates)) if j!=i]
+        aligned, reference, support = C.align_dynamic(tracks+[candidates[j][1] for j in others],ptr,p,qspec)
+        rec['temporal_support'] = support
+        if reference is None:
+            return finish(None,support['reason'],'')
+        n_targets = len(tracks)
+        tracks = aligned[:n_targets]
+        for j,tr in zip(others,aligned[n_targets:]):
+            candidates[j][1] = tr
+        candidates[i][1] = reference
+        rec['assumptions'].extend(['fixed_camera','approximately_constant_depth','image_plane_motion'])
+    for p,ptr,pobj,pinfo in candidates:
+        if pinfo.get('instance_ambiguous'):
+            flags.append('reference_instance_ambiguous')
         pf: list[str] = []
         px = _prior_px(p, ptr, pinfo, pf)
         psi, pcertain = _prior_si(p)
@@ -398,17 +476,21 @@ def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoCon
             pinfo["reason"] = "prior_motion_or_size_degenerate"
             continue
         s2d.append(psi / px)
+        record_track(ptr, pobj, "reference", len(s2d), measurement_px=float(px),
+                     known_si=float(psi), kind=p["kind"], scale_m_per_px=float(psi / px))
         pinfo.update({"px_quantity": px, "si": psi, "scale_m_per_px": psi / px, "flags": pf})
-        if prior_used is None:
-            prior_used = (p, ptr, pobj, pinfo)
+        prior_records.append((p,ptr,pobj,pinfo))
     rec["prior_tracks"] = pinfo_all
     scale2d = float(np.median(s2d)) if s2d else None
     rec["scale_2d_m_per_px"] = scale2d
 
-    is3d = row.category in ("3S", "3D") and bool(depth)
     rec["mode"] = "3d" if is3d else "2d"
 
     if not is3d:
+        rec['calibration_status'] = 'same_depth_2d'
+        rec['assumptions'].extend(['comparable_target_and_reference_depth','image_plane_extent'])
+        if len(s2d)>1 and max(s2d)/min(s2d)>1.25:
+            flags.append('reference_scales_disagree')
         if scale2d is None:
             reason = "prior_not_detected"
             if pinfo_all and all(pi.get("reason") == "gravity_no_falling_object" for pi in pinfo_all):
@@ -418,74 +500,86 @@ def solve(row, qspec: dict, priors: list[dict], depth: list[dict], ctx: VideoCon
             elif pinfo_all and all(str(pi.get("reason", "")).startswith("prior_unsupported") for pi in pinfo_all):
                 reason = "prior_unsupported"
             return finish(None, reason, "")
-        if filter_visibility and qspec["kind"] in ("speed", "accel"):
-            target_track, diagnostic = visible_motion_track(tracks[0], qspec["times"], ctx.w, ctx.h)
-            tracks = [target_track]
-            rec["visibility_filter"] = diagnostic
         views = [pixel_view(tr) for tr in tracks]
         qpx = quantity(qspec, views, flags)
         rec["target_px_quantity"] = qpx
         if qpx is None:
             return finish(None, "target_measurement_failed", "")
+        if qspec['kind']=='distance':
+            rec['distance_spread'] = C.distance_spread(views,scale2d)
+            if rec.get('temporal_support') and all('sign' in o['query'] for o in objs):
+                drift = [np.linalg.norm(np.ptp(M._centers(tr['box']),axis=0)) for tr in tracks]
+                if min(drift)>.03*max(ctx.w,ctx.h):
+                    flags.append('possible_camera_or_sign_motion')
+                    return finish(None,'static_camera_assumption_contradicted','')
+        for record,tr in zip(rec['tracks'],tracks):
+            retained_times = set(tr['t'].tolist())
+            for obs in record['observations']:
+                obs['used'] = obs['time_s'] in retained_times
         return finish(qpx * scale2d, None, "2d_scale")
 
-    # ---- 3D ----
+    # Depth is bound to each selected instance, never pooled as a scene-wide scale.
     w, h = ctx.w, ctx.h
-    f = None
-    if prior_used is not None and not prior_used[0].get("gravity"):
-        p, ptr, pobj, pinfo = prior_used
-        pd_ents = M.object_depth(pobj["query"], depth)
-        if pd_ents:
-            d = M.depth_series(pd_ents, ptr["t"], ptr["box"])
-            psi, _ = _prior_si(p)
-            f = _solve_focal(p, ptr, d, w, h, psi, flags)
-            rec["focal_calibrated_raw"] = f
-            if f is not None and not (FOCAL_RANGE[0] * max(w, h) <= f <= FOCAL_RANGE[1] * max(w, h)):
-                flags.append("focal_implausible")
-                f = None
-            rec["focal_source"] = "prior_depth" if f else None
-            if f is None:
-                flags.append("focal_calibration_failed")
-        else:
-            flags.append("prior_depth_missing")
-    tdepths = [M.object_depth(o["query"], depth) for o in objs]
-    has_td = all(bool(e) for e in tdepths)
-    if not has_td:
-        flags.append("target_depth_missing")
-    size_prior = prior_used is not None and prior_used[0]["kind"] == "size"
-    scene_d = float(np.median([e["d"] for e in depth]))
-    if f is not None and has_td:
-        method = "3d_calibrated_focal"
-    elif has_td:
-        # the target's own depth with an assumed field of view is bounded in error,
-        # whereas a prior measured at another depth is not
-        f = M.default_focal(w, h)
-        rec["focal_source"] = "default"
-        method = "3d_default_focal"
-    elif scale2d is not None and size_prior:
-        # target depth unknown; a size prior measured in pixels is a reliable local scale
-        method = "2d_scale_in_3d"
+    if rec.get('pair_tracking',{}).get('ambiguous'):
+        return finish(None,'ambiguous_target_depth_identity','')
+    target_depths = []
+    provenance = []
+    for i,(obj,track) in enumerate(zip(objs,tracks)):
+        multiple = 'pair_tracking' in rec or tinfo[i].get('multiple_instances',False)
+        values, diagnostic = C.depth_values(obj,depth,track,ambiguous=multiple)
+        provenance.append(dict(diagnostic,role='target',query=obj['query'],spatial=obj.get('spatial')))
+        if values is None:
+            rec['depth_provenance'] = provenance
+            reason = 'depth_missing_for_target' if diagnostic['status']=='missing_depth' else diagnostic['status']
+            return finish(None,reason,'')
+        target_depths.append(values)
+        rec['assumptions'].extend(diagnostic['assumptions'])
+    focals = []
+    for p,ptr,pobj,pinfo in prior_records:
+        if p.get('gravity'):
+            continue
+        values, diagnostic = C.depth_values(pobj,depth,ptr,ambiguous=pinfo.get('multiple_instances',False))
+        provenance.append(dict(diagnostic,role='reference',query=pobj['query'],spatial=pobj.get('spatial')))
+        if values is None:
+            if diagnostic['status']!='missing_depth':
+                rec['depth_provenance'] = provenance
+                return finish(None,diagnostic['status'],'')
+            continue
+        rec['assumptions'].extend(diagnostic['assumptions'])
+        psi,_ = _prior_si(p)
+        focal = _solve_focal(p,ptr,values,w,h,psi,flags)
+        pinfo['focal_calibrated_px'] = focal
+        if focal is None or not FOCAL_RANGE[0]*max(w,h) <= focal <= FOCAL_RANGE[1]*max(w,h):
+            rec['depth_provenance'] = provenance
+            return finish(None,'focal_calibration_failed','')
+        focals.append(focal)
+    rec['depth_provenance'] = provenance
+    if focals and max(focals)/min(focals)>1.25:
+        return finish(None,'incompatible_depth_calibrations','')
+    f = float(np.median(focals)) if focals else M.default_focal(w,h)
+    rec['focal_px'] = f
+    rec['focal_source'] = 'prior_depth' if focals else 'default'
+    rec['calibrated_focals_px'] = focals
+    if not focals:
+        rec['calibration_status'] = 'assumed_focal_length'
+        rec['assumptions'].append('assumed_camera_focal_length')
+        flags.append('prior_depth_missing')
+    elif any(p['status'].startswith('assumed') for p in provenance):
+        rec['calibration_status'] = 'assumption_based_depth'
     else:
-        # target depth unknown and the prior is kinematic (noisy in pixels):
-        # assume the target sits at the median annotated depth of the scene
-        if f is None:
-            f = M.default_focal(w, h)
-            rec["focal_source"] = "default"
-        scale2d = scene_d / f
-        rec["scene_median_depth"] = scene_d
-        method = "3d_scene_depth"
-    rec["focal_px"] = f
-    rec["scale_used_m_per_px"] = scale2d if method in ("2d_scale_in_3d", "3d_scene_depth") else None
-    if method in ("2d_scale_in_3d", "3d_scene_depth"):
-        views = [pixel_view(tr) for tr in tracks]
-        qv = quantity(qspec, views, flags)
-        rec["target_px_quantity"] = qv
-        if qv is None:
-            return finish(None, "target_measurement_failed", "")
-        return finish(qv * scale2d, None, method)
-    views = [metric3d_view(tr, M.depth_series(e, tr["t"], tr["box"]), f, w, h) for tr, e in zip(tracks, tdepths)]
-    qv = quantity(qspec, views, flags)
-    rec["target_metric_quantity"] = qv
+        rec['calibration_status'] = 'depth_calibrated'
+    rec['assumptions'].append('image_plane_extent')
+    views = [metric3d_view(tr,d,f,w,h) for tr,d in zip(tracks,target_depths)]
+    for record,track,view in zip(rec['tracks'],tracks,views):
+        record['positions_3d_m'] = view.pos.tolist()
+        record['size_factors_m_per_px'] = view.size_factor.tolist()
+        retained_times = set(track['t'].tolist())
+        for obs in record['observations']:
+            obs['used'] = obs['time_s'] in retained_times
+    qv = quantity(qspec,views,flags)
+    rec['target_metric_quantity'] = qv
     if qv is None:
-        return finish(None, "target_measurement_failed", "")
-    return finish(qv, None, method)
+        return finish(None,'target_measurement_failed','')
+    if qspec['kind']=='distance':
+        rec['distance_spread'] = C.distance_spread(views)
+    return finish(qv,None,'3d_calibrated_focal' if focals else '3d_default_focal')

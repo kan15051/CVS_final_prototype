@@ -4,10 +4,12 @@
 Drop a new YAML into QuantiPhy/configs/ and it shows up as "qp:<name>" in the app.
 """
 import math
+from time import perf_counter
 
 from .._paths import QUANTIPHY_ROOT
 from ..media import image_as_video
 from . import Answer, PhysicsQAModel, guess_unit, question_unit, register
+from ..prepared_cache import prepared_frames, preparation_key
 
 CONFIG_DIR = QUANTIPHY_ROOT / "configs"
 IMAGE_NOTE = " (The input is a single still image, not a video.)"
@@ -40,13 +42,18 @@ class QPConfigModel(PhysicsQAModel):
     def answer(self, media, prior, question, depth_info=""):
         from qp.prompting import build_question_text
 
-        video, metadata = self._frames(media)
+        started = perf_counter()
+        key = preparation_key(media, self.cfg)
+        video, metadata, preparation_hit = prepared_frames.get(key, lambda: self._frames(media))
+        prepared = perf_counter()
         user_text = build_question_text(question, prior, depth_info)
         if media.kind == "image":
             user_text += IMAGE_NOTE
         user_text += self.cfg.prompt_suffix
         raw = self.backend.generate(video, metadata, user_text, self.system_prompt)
+        generated = perf_counter()
         value = self.parse(raw)
+        finished = perf_counter()
         return Answer(
             value=None if math.isnan(value) else value,
             unit=guess_unit(raw) or question_unit(question),
@@ -56,6 +63,9 @@ class QPConfigModel(PhysicsQAModel):
                 "system_prompt": self.system_prompt,
                 "user_prompt": user_text,
                 "frames": f"{tuple(video.shape)} (T, C, H, W), fps={metadata['fps']}",
+                "Preparation cache hit": preparation_hit,
+                "Timing (seconds)": dict(preparation=prepared-started, generation=generated-prepared,
+                                          parsing=finished-generated, total=finished-started),
             },
         )
 

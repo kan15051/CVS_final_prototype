@@ -21,8 +21,10 @@ from prototype import dataset  # noqa: E402
 from prototype._paths import QUANTIPHY_ROOT  # noqa: E402
 from prototype.media import (IMAGE_EXTS, VIDEO_EXTS, MediaInput, browser_playable, kind_from_path,  # noqa: E402
                              probe_fps, save_upload)
-from prototype.models import DESCRIPTIONS, available_models  # noqa: E402
+from prototype.models import DESCRIPTIONS, available_models, question_unit  # noqa: E402
 from prototype.runtime import ModelSlot, is_out_of_memory  # noqa: E402
+from prototype.evidence_ui import render_evidence  # noqa: E402
+from prototype.comparison_ui import render_independent_check  # noqa: E402
 
 st.set_page_config(page_title="Physics QA prototype", layout="wide")
 
@@ -76,6 +78,8 @@ st.title("Physics quantity QA")
 media = None
 prior = question = depth_info = ""
 ground_truth = None
+ground_truth_unit = None
+automatic_reference = False
 item_key = None
 
 # ── input: QuantiPhy validation ─────────────────────────────────
@@ -130,6 +134,8 @@ if source == "QuantiPhy validation":
         question = st.text_area("Question", value=str(row["question"]), key=f"question_{qid}", height=80)
     media = MediaInput("video", Path(videos[video_id]), fps)
     ground_truth = float(row["ground_truth_posterior"])
+    # GT belongs to the original dataset question, even if the editable question changes.
+    ground_truth_unit = question_unit(str(row["question"]))
     item_key = f"val:{qid}"
 
 # ── input: upload ───────────────────────────────────────────────
@@ -161,19 +167,33 @@ else:
                                 height=80)
 
 # ── answer ──────────────────────────────────────────────────────
+if source == 'Upload my own' and model_name == 'Frame geometry':
+    automatic_reference = st.checkbox('Find an automatic reference when Prior is empty', value=False)
+    if automatic_reference:
+        st.caption('Assumes a standing person is 1.7 m tall or a tennis ball is 0.067 m across. '
+                   'These sizes are unverified. A typed prior takes precedence; missing or ambiguous references give no measurement.')
+
 st.divider()
 signature = (model_name, item_key, prior, question, depth_info, getattr(media, "fps", None))
+if automatic_reference:
+    signature += ('automatic_reference',)
 ready = media is not None and question.strip()
 if st.button("Answer", type="primary", disabled=not ready):
+    st.session_state.pop('geometry_check',None)
     try:
+        started = time.perf_counter()
         if slot.name != model_name:
             with st.spinner(f"Loading {model_name}" + (f" (unloading {slot.name})" if slot.name else "") + "..."):
                 slot.load(model_name)
         with st.spinner("Thinking..."):
-            t0 = time.time()  # model loading is not counted
-            ans = slot.answer(model_name, media, prior.strip(), question.strip(), depth_info.strip())
-            seconds = time.time() - t0
-        st.session_state["result"] = {"sig": signature, "answer": ans, "seconds": seconds, "error": None}
+            t0 = time.perf_counter()
+            options = {'automatic_reference': True} if automatic_reference else {}
+            ans = slot.answer(model_name, media, prior.strip(), question.strip(), depth_info.strip(), **options)
+            finished = time.perf_counter()
+            seconds = finished - started
+        st.session_state["result"] = {"sig": signature, "answer": ans, "seconds": seconds, "error": None,
+                                     "timings": dict(model_loading=t0-started, answer_execution=finished-t0,
+                                                     total=seconds)}
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         if is_out_of_memory(exc):
@@ -196,16 +216,35 @@ if result and result["sig"] == signature:
     else:
         ans = result["answer"]
         cols = st.columns(4)
-        cols[0].metric("Model answer",f"{fmt(ans.value)} {ans.unit or ''}".strip())
+        fallback = ans.evidence is not None and ans.evidence.get("used_fallback", False)
+        assumed_reference = bool((ans.evidence or {}).get('automatic_reference', {}).get('selected'))
+        label = 'Measurement unavailable' if fallback else ('Estimated answer' if assumed_reference else 'Model answer')
+        cols[0].metric(label,
+                       "—" if fallback else f"{fmt(ans.value)} {ans.unit or ''}".strip())
         cols[1].metric("Latency", f"{result['seconds']:.2f} s")
+        if result.get('timings'):
+            cols[1].caption('Includes model loading and answer execution; excludes page rendering.')
+            with st.expander('Where the time went'):
+                st.json(result['timings'])
+                if ans.extra.get('Timing (seconds)'):
+                    st.json(ans.extra['Timing (seconds)'])
+                if 'Preparation cache hit' in ans.extra:
+                    st.caption('Prepared frames: '+('reused' if ans.extra['Preparation cache hit'] else 'fresh / cache bypass'))
         if ground_truth is not None:
-            score = dataset.mra(ans.value, ground_truth)
-            rel = abs(abs(ans.value) - ground_truth) / ground_truth if ans.ok and ground_truth else math.nan
-            cols[2].metric("Ground truth", fmt(ground_truth))
-            cols[3].metric("MRA", fmt(score), help=f"Relative error {fmt(rel)}")
+            score, rel, score_reason = dataset.score_answer(ans, ground_truth, ground_truth_unit)
+            cols[2].metric("Ground truth", f"{fmt(ground_truth)} {ground_truth_unit or '(unit unknown)'}")
+            cols[3].metric("MRA", fmt(score))
+            cols[3].caption("Mean Relative Accuracy (0–1): higher is better. Averaged across 10 relative-error thresholds.")
+            if score_reason:
+                cols[3].caption(score_reason)
+            else:
+                cols[3].caption(f"Relative error: {rel:.1%} · compared in {ground_truth_unit}")
         if not ans.ok:
             st.warning("The model's reply had no number in it.")
-        with st.expander("Model output", expanded=True):
+        render_evidence(media, ans)
+        if model_name.startswith('qp:'):
+            render_independent_check(media,prior,question,depth_info,ans,signature)
+        with st.expander("Diagnostic model output" if fallback else "Model output", expanded=not fallback):
             st.code(ans.raw_text or "(empty)", language=None)
         if ans.extra:
             with st.expander("Details (prompt, frames, ...)"):

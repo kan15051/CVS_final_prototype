@@ -356,7 +356,13 @@ def _parse_prior_line(line: str) -> dict | None:
     if not m:
         m = re.search(r"^(.*?)(?:=|~)\s*(" + _NUM + r")\s*([a-z/^²2]*)", s)
         if not m:
-            return None
+            # User-entered priors often omit '='. Accept a trailing quantity
+            # only with an explicit known unit, so a time/number alone cannot
+            # silently become a physical reference.
+            m = re.fullmatch(r"(.*?\S)(?:\s+is\s+|\s*:\s*|\s+)(" + _NUM
+                             + r")\s*([a-z/^²2]+)\s*[.!]?", s)
+            if not m or not any(unit_to_si(m.group(3), dim)[1] for dim in ("L", "V", "A")):
+                return None
     desc, value, unit = m.group(1).strip(), float(m.group(2)), m.group(3)
     # "t=1.5, ball acceleration = 3.0" : the first '=' belongs to the time
     times = {}
@@ -443,7 +449,8 @@ def parse_prior(prior: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 _DEPTH_RE = re.compile(
-    r"(?:t\s*=\s*(" + _NUM + r")\s*s?\s*,\s*)?distance[_ ]?(.*?)\s*=\s*(" + _NUM + r")\s*[ms]?\b"
+    r"(?:t\s*=\s*(" + _NUM + r")\s*s?\s*,\s*)?distance[_ ]?(.*?)\s*=\s*(" + _NUM
+    + r")\s*(cm|mm|km|m|meters?|metres?|centimeters?|millimeters?|kilometers?)?\s*$"
 )
 
 
@@ -462,7 +469,8 @@ def parse_depth(depth_info) -> list[dict]:
         name = re.sub(r"[_]+", " ", name)
         name = re.sub(r"\b(?:camera|and|the|to)\b", " ", name)
         toks = [w for w in re.split(r"[^a-z0-9]+", name) if w]
-        out.append({"name": " ".join(toks), "tokens": toks, "t": t, "d": float(m.group(3))})
+        factor,_ = unit_to_si(m.group(4) or 'm','L')
+        out.append({"name": " ".join(toks), "tokens": toks, "t": t, "d": float(m.group(3))*factor})
     return out
 
 

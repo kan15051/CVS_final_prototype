@@ -95,7 +95,8 @@ def load_detections(media, queries):
 
     endpoint = os.environ.get("FRAME_GEOMETRY_URL")
     if not endpoint:
-        raise ValueError("No cached detections for this video and question. Configure the remote detector or supply its cache.")
+        raise ValueError(f"No cached detections for this {media.kind} and question. "
+                         "Configure FRAME_GEOMETRY_URL for the GPU detector or supply its cache.")
     payload = request_detections(media.path, media.kind, queries, endpoint)
     meta, detections = unpack_detections(payload, queries)
     if path is not None:

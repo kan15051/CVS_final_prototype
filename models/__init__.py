@@ -32,6 +32,7 @@ class Answer:
     unit: str | None = None
     raw_text: str = ""  # what the model actually said
     extra: dict = field(default_factory=dict)  # debug info shown in the app (prompt, frames, ...)
+    evidence: dict | None = None  # optional, actual measurement provenance (not generated explanation)
 
     @property
     def ok(self):
