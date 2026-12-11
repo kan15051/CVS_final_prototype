@@ -244,7 +244,8 @@ if result and result["sig"] == signature:
         render_evidence(media, ans)
         if model_name.startswith('qp:'):
             render_independent_check(media,prior,question,depth_info,ans,signature)
-        with st.expander("Diagnostic model output" if fallback else "Model output", expanded=not fallback):
+        # Open only when it is the sole explanation; measured answers already show boxes and steps above.
+        with st.expander("Diagnostic model output" if fallback else "Model output", expanded=ans.evidence is None):
             st.code(ans.raw_text or "(empty)", language=None)
         if ans.extra:
             with st.expander("Details (prompt, frames, ...)"):
